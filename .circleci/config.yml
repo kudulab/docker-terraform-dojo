@@ -50,12 +50,14 @@ jobs:
       - run:
           name: Install dojo
           command: |
-            version="0.12.1"
+            version="0.13.3"
+            sha256="702c9d5f66c4b87f4c950794794fa9fd7a1f1cefa045841805ccb2b8250d5364"
             wget -O /tmp/dojo https://github.com/kudulab/dojo/releases/download/${version}/dojo_linux_amd64
+            echo "${sha256}  /tmp/dojo" | sha256sum -c -
             chmod +x /tmp/dojo
             sudo mv /tmp/dojo /usr/bin/dojo
       - run:
-          command: sudo git clone https://github.com/bats-core/bats-core /opt/bats-core
+          command: sudo git clone https://github.com/bats-core/bats-core /opt/bats-core && sudo /opt/bats-core/install.sh /usr/local
       - run:
           command: sudo git clone https://github.com/bats-core/bats-assert /opt/bats-assert
       - run:
@@ -93,5 +95,5 @@ commands:
 executors:
   platform:
     machine:
-      image: ubuntu-2204:2023.02.1
+      image: ubuntu-2204:2026.10.1
     working_directory: ~/repo

@@ -1,124 +1,128 @@
-FROM alpine:3.23.0
+# Base image pinned by tag and by digest of the multi-arch index.
+# To update: docker buildx imagetools inspect alpine:<version>
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS base
+
+ENV TERRAFORM_VERSION=1.17.2
+
+ENV TF_PROVIDER_CONSUL_VERSION="2.24.0" \
+  TF_PROVIDER_OPENSTACK_VERSION="3.4.0" \
+  TF_PROVIDER_AWS_VERSION="6.73.0" \
+  TF_PROVIDER_GOOGLE_VERSION="8.12.0" \
+  TF_PROVIDER_NULL_VERSION="3.3.2" \
+  TF_PROVIDER_EXTERNAL_VERSION="2.4.2" \
+  TF_PROVIDER_LOCAL_VERSION="2.9.1" \
+  TF_PROVIDER_TEMPLATE_VERSION="2.2.0" \
+  TF_PROVIDER_TIME_VERSION="0.14.2" \
+  TF_PROVIDER_VAULT_VERSION="5.13.0"
+
+############
+# Build stage: download Terraform and providers, verify GPG signatures of
+# their SHA256SUMS files with pinned public keys (image/gpg/) and verify the
+# sha256 of every zip. Nothing from this stage except the verified binaries
+# ends up in the final image.
+FROM base AS downloader
+RUN apk add --no-cache curl gnupg unzip
+COPY gpg/hashicorp.asc gpg/terraform-provider-openstack.asc /tmp/keys/
+COPY fetch-verified.sh /usr/local/bin/fetch-verified.sh
+# HashiCorp key fingerprint: C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F
+#   (https://www.hashicorp.com/trust/security). HashiCorp publishes
+#   *_SHA256SUMS.72D7468F.sig made with this key for all releases, including
+#   ones originally signed with the pre-2021 key (e.g. template 2.2.0).
+# terraform-provider-openstack key fingerprint: 7B15 8EBF 5DA7 26AC 3FF8 7344 4F80 527A 391B EFD2
+#   (from https://registry.terraform.io/v1/providers/terraform-provider-openstack/openstack/<version>/download/linux/amd64)
+RUN set -eu; cd /tmp/keys &&\
+  gpg --dearmor < hashicorp.asc > hashicorp.gpg &&\
+  gpg --dearmor < terraform-provider-openstack.asc > openstack.gpg &&\
+  gpg --show-keys --with-colons hashicorp.gpg | grep -q '^fpr:::::::::C874011F0AB405110D02105534365D9472D7468F:$' &&\
+  gpg --show-keys --with-colons openstack.gpg | grep -q '^fpr:::::::::7B158EBF5DA726AC3FF873444F80527A391BEFD2:$'
+
+RUN set -eu; cd /tmp &&\
+  fetch-verified.sh /tmp/keys/hashicorp.gpg \
+    "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_" \
+    "terraform_${TERRAFORM_VERSION}_linux_amd64.zip" /tmp/dl/terraform SHA256SUMS.72D7468F.sig &&\
+  mkdir -p /out/bin &&\
+  unzip -o -q "/tmp/dl/terraform/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" terraform -d /out/bin
+
+# Providers are unpacked whole (binary plus LICENSE/README etc.), exactly as
+# Terraform itself populates a plugin cache, so the cached copies match the
+# registry "h1:" hashes in dependency lock files generated outside this image.
+RUN set -eu; cache=/out/plugin-cache/registry.terraform.io &&\
+  install_provider() { \
+    ns="$1"; name="$2"; version="$3"; keyring="$4"; url_prefix="$5"; sig_suffix="$6"; \
+    zip="terraform-provider-${name}_${version}_linux_amd64.zip"; \
+    dir="${cache}/${ns}/${name}/${version}/linux_amd64"; \
+    fetch-verified.sh "${keyring}" "${url_prefix}" "${zip}" "/tmp/dl/${name}" "${sig_suffix}" && \
+    mkdir -p "${dir}" && \
+    unzip -o -q "/tmp/dl/${name}/${zip}" -d "${dir}" && \
+    rm -rf "/tmp/dl/${name}"; \
+  } &&\
+  hc() { install_provider hashicorp "$1" "$2" /tmp/keys/hashicorp.gpg \
+    "https://releases.hashicorp.com/terraform-provider-$1/$2/terraform-provider-$1_$2_" SHA256SUMS.72D7468F.sig; } &&\
+  install_provider terraform-provider-openstack openstack "${TF_PROVIDER_OPENSTACK_VERSION}" /tmp/keys/openstack.gpg \
+    "https://github.com/terraform-provider-openstack/terraform-provider-openstack/releases/download/v${TF_PROVIDER_OPENSTACK_VERSION}/terraform-provider-openstack_${TF_PROVIDER_OPENSTACK_VERSION}_" SHA256SUMS.sig &&\
+  hc aws "${TF_PROVIDER_AWS_VERSION}" &&\
+  hc google "${TF_PROVIDER_GOOGLE_VERSION}" &&\
+  hc vault "${TF_PROVIDER_VAULT_VERSION}" &&\
+  hc null "${TF_PROVIDER_NULL_VERSION}" &&\
+  hc consul "${TF_PROVIDER_CONSUL_VERSION}" &&\
+  hc external "${TF_PROVIDER_EXTERNAL_VERSION}" &&\
+  hc local "${TF_PROVIDER_LOCAL_VERSION}" &&\
+  hc template "${TF_PROVIDER_TEMPLATE_VERSION}" &&\
+  hc time "${TF_PROVIDER_TIME_VERSION}"
+
+# assume-role has no signed checksums upstream; pin the sha256 of the release binary
+ENV ASSUME_ROLE_VERSION=0.3.2 \
+  ASSUME_ROLE_SHA256=40f9ee534ed3e70baaa5d9bfeafe7ca846771bd760d8ca9a8b746d99847d3a71
+RUN set -eu; cd /tmp &&\
+  curl -fsSL --retry 3 -o assume-role-Linux "https://github.com/remind101/assume-role/releases/download/${ASSUME_ROLE_VERSION}/assume-role-Linux" &&\
+  echo "${ASSUME_ROLE_SHA256}  assume-role-Linux" | sha256sum -c - &&\
+  install -m 0755 assume-role-Linux /out/bin/assume-role
+
+############
+# Final image
+FROM base
 
 ############
 # For Dojo:
 # * entrypoint requires sudo and shadow
 # * git is needed to install dojo image configs
-ENV DOJO_VERSION=0.12.1
-RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories && \
-  apk add --no-cache bash shadow sudo git && \
-  git clone --depth 1 -b ${DOJO_VERSION} https://github.com/kudulab/dojo.git /tmp/dojo_git &&\
+# Dojo image scripts are pinned to the commit of tag ${DOJO_VERSION}.
+ENV DOJO_VERSION=0.13.3 \
+  DOJO_COMMIT=d978b5c8fb1d53197b9f028e3438bc28db2bdd9b
+RUN apk add --no-cache bash shadow sudo git && \
+  git init -q /tmp/dojo_git && \
+  git -C /tmp/dojo_git fetch -q --depth 1 https://github.com/kudulab/dojo.git ${DOJO_COMMIT} && \
+  git -C /tmp/dojo_git checkout -q FETCH_HEAD && \
+  test "$(git -C /tmp/dojo_git rev-parse HEAD)" = "${DOJO_COMMIT}" && \
   /tmp/dojo_git/image_scripts/src/install.sh && \
   rm -r /tmp/dojo_git
 ############
-
-ENV TERRAFORM_VERSION=1.14.1
 
 # * font-bitstream-type1 is for graphviz, without it, when generating a png file,
 # the text just ends up being a string of boxes
 # * openssh-client is needed in infra-ai_stc
 # * curl-dev is needed for curl to work
 # * curl is needed to get next_version from Consul
-RUN apk add --update wget graphviz font-bitstream-type1 openssh-client curl curl-dev make
+# * jq to parse json in bash
+RUN apk add --no-cache wget graphviz font-bitstream-type1 openssh-client curl curl-dev make jq
 
 # pretty bash prompt
 COPY bashrc /home/dojo/.bashrc
 COPY profile /home/dojo/.profile
 RUN chown dojo:dojo /home/dojo/.bashrc /home/dojo/.profile
 
-# install jq to parse json in bash
-RUN wget --tries=3 --retry-connrefused --wait=3 --random-wait --quiet --show-progress --progress=bar:force https://github.com/stedolan/jq/releases/download/jq-1.5/jq-linux64 &&\
-  chmod +x ./jq-linux64 &&\
-  mv ./jq-linux64 /usr/bin/jq
+# terraform and assume-role (a handy tool), verified in the downloader stage
+COPY --from=downloader /out/bin/terraform /bin/terraform
+COPY --from=downloader /out/bin/assume-role /usr/bin/assume-role
 
-# install assume-role which is a handy tool
-RUN wget --tries=3 --retry-connrefused --wait=3 --random-wait --quiet --show-progress --progress=bar:force https://github.com/remind101/assume-role/releases/download/0.3.2/assume-role-Linux &&\
-  chmod +x ./assume-role-Linux &&\
-  mv ./assume-role-Linux /usr/bin/assume-role
+# terraform providers, verified in the downloader stage
+COPY --from=downloader --chown=dojo:dojo /out/plugin-cache /home/dojo/.terraform.d/plugin-cache
+RUN chown dojo:dojo /home/dojo/.terraform.d
 
-RUN wget https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip &&\
-  wget -O terraform_${TERRAFORM_VERSION}_SHA256SUMS https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_SHA256SUMS &&\
-  cat terraform_${TERRAFORM_VERSION}_SHA256SUMS | grep linux_amd64 > mySHA256SUM.txt &&\
-  sha256sum -cs mySHA256SUM.txt &&\
-  unzip -o terraform_${TERRAFORM_VERSION}_linux_amd64.zip -d /bin &&\
-  rm -f terraform_${TERRAFORM_VERSION}_linux_amd64.zip
-
-# install plugins
-ENV TF_PROVIDER_CONSUL_VERSION="2.22.1" \
-  TF_PROVIDER_OPENSTACK_VERSION="3.4.0" \
-  TF_PROVIDER_AWS_VERSION="6.25.0" \
-  TF_PROVIDER_GOOGLE_VERSION="7.12.0" \
-  TF_PROVIDER_NULL_VERSION="3.2.4" \
-  TF_PROVIDER_EXTERNAL_VERSION="2.3.5" \
-  TF_PROVIDER_LOCAL_VERSION="2.6.1" \
-  TF_PROVIDER_TEMPLATE_VERSION="2.2.0" \
-  TF_PROVIDER_TIME_VERSION="0.13.1" \
-  TF_PROVIDER_VAULT_VERSION="5.6.0"
-RUN mkdir -p /home/dojo/.terraform.d/plugin-cache/ && cd /tmp &&\
-  wget https://github.com/terraform-provider-openstack/terraform-provider-openstack/releases/download/v${TF_PROVIDER_OPENSTACK_VERSION}/terraform-provider-openstack_${TF_PROVIDER_OPENSTACK_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-openstack_${TF_PROVIDER_OPENSTACK_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-openstack_${TF_PROVIDER_OPENSTACK_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/terraform-provider-openstack/openstack/${TF_PROVIDER_OPENSTACK_VERSION}/linux_amd64 && \
-  mv terraform-provider-openstack* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/terraform-provider-openstack/openstack/${TF_PROVIDER_OPENSTACK_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-aws/${TF_PROVIDER_AWS_VERSION}/terraform-provider-aws_${TF_PROVIDER_AWS_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-aws_${TF_PROVIDER_AWS_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-aws_${TF_PROVIDER_AWS_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/aws/${TF_PROVIDER_AWS_VERSION}/linux_amd64 && \
-  mv terraform-provider-aws* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/aws/${TF_PROVIDER_AWS_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-google/${TF_PROVIDER_GOOGLE_VERSION}/terraform-provider-google_${TF_PROVIDER_GOOGLE_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-google_${TF_PROVIDER_GOOGLE_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-google_${TF_PROVIDER_GOOGLE_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/google/${TF_PROVIDER_GOOGLE_VERSION}/linux_amd64 && \
-  mv terraform-provider-google_* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/google/${TF_PROVIDER_GOOGLE_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-vault/${TF_PROVIDER_VAULT_VERSION}/terraform-provider-vault_${TF_PROVIDER_VAULT_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-vault_${TF_PROVIDER_VAULT_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-vault_${TF_PROVIDER_VAULT_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/vault/${TF_PROVIDER_VAULT_VERSION}/linux_amd64 && \
-  mv terraform-provider-vault* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/vault/${TF_PROVIDER_VAULT_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-null/${TF_PROVIDER_NULL_VERSION}/terraform-provider-null_${TF_PROVIDER_NULL_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-null_${TF_PROVIDER_NULL_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-null_${TF_PROVIDER_NULL_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/null/${TF_PROVIDER_NULL_VERSION}/linux_amd64 && \
-  mv terraform-provider-null* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/null/${TF_PROVIDER_NULL_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-consul/${TF_PROVIDER_CONSUL_VERSION}/terraform-provider-consul_${TF_PROVIDER_CONSUL_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-consul_${TF_PROVIDER_CONSUL_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-consul_${TF_PROVIDER_CONSUL_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/consul/${TF_PROVIDER_CONSUL_VERSION}/linux_amd64 && \
-  mv terraform-provider-consul* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/consul/${TF_PROVIDER_CONSUL_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-external/${TF_PROVIDER_EXTERNAL_VERSION}/terraform-provider-external_${TF_PROVIDER_EXTERNAL_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-external_${TF_PROVIDER_EXTERNAL_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-external_${TF_PROVIDER_EXTERNAL_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/external/${TF_PROVIDER_EXTERNAL_VERSION}/linux_amd64 && \
-  mv terraform-provider-external* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/external/${TF_PROVIDER_EXTERNAL_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-local/${TF_PROVIDER_LOCAL_VERSION}/terraform-provider-local_${TF_PROVIDER_LOCAL_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-local_${TF_PROVIDER_LOCAL_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-local_${TF_PROVIDER_LOCAL_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/local/${TF_PROVIDER_LOCAL_VERSION}/linux_amd64 && \
-  mv terraform-provider-local* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/local/${TF_PROVIDER_LOCAL_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-template/${TF_PROVIDER_TEMPLATE_VERSION}/terraform-provider-template_${TF_PROVIDER_TEMPLATE_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-template_${TF_PROVIDER_TEMPLATE_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-template_${TF_PROVIDER_TEMPLATE_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/template/${TF_PROVIDER_TEMPLATE_VERSION}/linux_amd64 && \
-  mv terraform-provider-template* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/template/${TF_PROVIDER_TEMPLATE_VERSION}/linux_amd64 &&\
-
-  wget https://releases.hashicorp.com/terraform-provider-time/${TF_PROVIDER_TIME_VERSION}/terraform-provider-time_${TF_PROVIDER_TIME_VERSION}_linux_amd64.zip &&\
-  unzip -o terraform-provider-time_${TF_PROVIDER_TIME_VERSION}_linux_amd64.zip &&\
-  rm terraform-provider-time_${TF_PROVIDER_TIME_VERSION}_linux_amd64.zip &&\
-  mkdir -p /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/time/${TF_PROVIDER_TIME_VERSION}/linux_amd64 && \
-  mv terraform-provider-time_* /home/dojo/.terraform.d/plugin-cache//registry.terraform.io/hashicorp/time/${TF_PROVIDER_TIME_VERSION}/linux_amd64 &&\
-
-  chown dojo:dojo -R /home/dojo/.terraform.d/
-
-ENV AWS_CLI_VERSION=2.32.12-r0
-RUN apk update && apk add --no-cache aws-cli=${AWS_CLI_VERSION}
+# AWS CLI from the alpine community repository of the base image's release
+# (apk verifies package signatures)
+ENV AWS_CLI_VERSION=2.34.63-r0
+RUN apk add --no-cache aws-cli=${AWS_CLI_VERSION}
 
 COPY terraformrc /home/dojo/.terraformrc
 RUN chown dojo:dojo /home/dojo/.terraformrc

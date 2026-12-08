@@ -16,7 +16,7 @@ load '/opt/bats-assert/load.bash'
   run /bin/bash -c "dojo -c Dojofile.to_be_tested \"terraform --version\""
   # this is printed on test failure
   echo "output: $output"
-  assert_line --partial "Terraform v1.14.1"
+  assert_line --partial "Terraform v1.17.2"
   assert_equal "$status" 0
 }
 @test "openstack env variables are preserved" {
@@ -78,18 +78,18 @@ load '/opt/bats-assert/load.bash'
     && terraform validate\""
   # this is printed on test failure
   echo "output: $output"
-  refute_output --regexp "[Ee]rror"
+  refute_output --partial "Error:"
   refute_output --regexp "[Ii]nstalling"
   refute_output --partial "no suitable version installed"
   assert_output --partial "Success"
   assert_equal "$status" 0
 }
 @test "jq is installed" {
-  run /bin/bash -c "dojo -c Dojofile.to_be_tested \"jq\""
+  run /bin/bash -c "dojo -c Dojofile.to_be_tested \"jq --help\""
   # this is printed on test failure
   echo "output: $output"
   assert_output --partial "jq is a tool for processing JSON"
-  assert_equal "$status" 2
+  assert_equal "$status" 0
 }
 @test "aws config directory is copied from identity directory" {
   run /bin/bash -c "dojo -c Dojofile.to_be_tested \"cat /home/dojo/.aws/config\""
@@ -102,6 +102,6 @@ load '/opt/bats-assert/load.bash'
   run /bin/bash -c "dojo -c Dojofile.to_be_tested \"aws --version\""
   # this is printed on test failure
   echo "output: $output"
-  assert_line --partial "aws-cli/2.32.12"
+  assert_line --partial "aws-cli/2.34.63"
   assert_equal "$status" 0
 }

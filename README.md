@@ -26,7 +26,7 @@ By default, current directory in docker container is `/dojo/work`.
 
  * base image is alpine, to make this image as small as possible
  * terraform binary on the PATH
- * terraform plugins: consul, openstack, aws, null, external, local, template, vault.
+ * terraform plugins: consul, openstack, aws, google, null, external, local, template, time, vault.
  * `jq` to parse JSON from bash scripts
  * `dot` to generate infrastructure graphs from terraform
  * a minimal ssh and git setup - to clone terraform modules

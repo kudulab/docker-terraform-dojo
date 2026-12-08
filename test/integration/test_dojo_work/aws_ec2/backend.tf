@@ -1,12 +1,12 @@
 terraform {
-  required_version = "= 1.14.1"
+  required_version = "= 1.17.2"
 
   required_providers {
     aws = {
-      version = "= 6.25.0"
+      version = "= 6.73.0"
     }
     null = {
-      version = "= 3.2.4"
+      version = "= 3.3.2"
     }
     # Simply for the sake of verification
     openstack = {

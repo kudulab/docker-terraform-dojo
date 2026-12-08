@@ -1,3 +1,22 @@
+### 1.14.0 (2026-Dec-06)
+
+* Terraform 1.17.2
+* Dojo image scripts 0.13.3
+* new base image alpine:3.24.4, pinned by digest
+* Terraform AWS provider 6.73.0
+* Terraform GCP provider 8.12.0
+* Terraform Vault provider 5.13.0
+* Terraform Consul provider 2.24.0
+* Terraform time provider 0.14.2
+* Terraform local provider 2.9.1
+* Terraform external provider 2.4.2
+* Terraform null provider 3.3.2
+* AWS CLI 2.34.63, installed from the alpine 3.24 community repository instead of edge (the edge repository is no longer enabled)
+* jq 1.8.2 installed from alpine packages (was jq 1.5 binary from GitHub)
+* providers in the plugin cache are unpacked whole (as Terraform does), so they match registry `h1:` hashes in lock files generated outside this image
+* supply-chain hardening: GPG signatures of Terraform and provider SHA256SUMS are verified with pinned keys and every zip is verified by sha256; assume-role verified by sha256; Dojo image scripts pinned to a commit SHA
+* CI: machine image ubuntu-2204:2026.10.1, Dojo binary verified by sha256, bats installed explicitly (newer machine images no longer include it); `./tasks` verifies sha256 of releaser, docker-ops and secret-ops
+
 ### 1.13.0 (2025-Dec-09)
 
 * Terraform 1.14.1
